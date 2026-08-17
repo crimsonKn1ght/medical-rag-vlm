@@ -1,37 +1,90 @@
-# Vision-Language Model (VLM) - Stage 1 Feature Alignment
+# Medical RAG-VLM
 
-A minimal, efficient implementation of a Vision-Language Model following the LLaVA architecture. This project trains only a lightweight MLP connector to align frozen CLIP vision features with a frozen LLM, achieving effective multimodal understanding with minimal computational cost.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat)](requirements.txt)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-ee4c2c.svg?style=flat)](requirements.txt)
 
-## Overview
+Retrieval grounding for medical vision-language models, built to measure how much of a
+frozen medical VLM's hallucination on radiology VQA can be removed by giving it retrieved
+evidence instead of retraining it.
+
+The main path evaluates frozen medical VLMs on VQA-RAD and PathVQA, first without
+retrieval to characterise the baseline hallucination rate, then with visual, BM25 and
+hybrid retrieval over a MIMIC-CXR image/report corpus. Retrieval mode, context token
+budget and rerank weights are the ablation knobs. [`RESEARCH_ALIGNMENT.md`](RESEARCH_ALIGNMENT.md)
+maps each research phase onto the command that runs it.
+
+A second path is kept alongside it: the LLaVA-style connector training code this repository
+started from, retained as the `custom_connector_baseline` arm so a trained-from-scratch
+connector can be compared against the frozen-VLM results. It is documented in
+[Connector baseline](#connector-baseline-llava-style-stage-1) below.
+
+## Medical RAG pipeline
+
+Medical data is read from local paths configured in `configs/medical_rag_vlm.yaml`, since
+MIMIC-CXR is gated. Do not commit clinical datasets or generated outputs.
+
+```bash
+# Build MIMIC-CXR image/report retrieval indexes
+python medical_rag_experiments.py build-index --config configs/medical_rag_vlm.yaml
+
+# Frozen medical VLM baseline, no retrieval
+python medical_rag_experiments.py baseline-eval --config configs/medical_rag_vlm.yaml
+
+# Retrieval ablations
+python medical_rag_experiments.py rag-eval --mode visual --config configs/medical_rag_vlm.yaml
+python medical_rag_experiments.py rag-eval --mode bm25   --config configs/medical_rag_vlm.yaml
+python medical_rag_experiments.py rag-eval --mode hybrid --config configs/medical_rag_vlm.yaml
+```
+
+Each run writes `per_sample.jsonl`, `per_sample.csv` and `aggregate_metrics.json` under
+`outputs/`. `faiss` is used when installed; otherwise dense retrieval falls back to a NumPy
+cosine search, so the test suite runs offline. Dataset layout, the expected VQA and manifest
+schemas, and the phase-by-phase command mapping are in
+[`RESEARCH_ALIGNMENT.md`](RESEARCH_ALIGNMENT.md).
+
+Tests:
+
+```bash
+python -m unittest tests.test_medical_rag
+```
+
+## Connector baseline (LLaVA-style Stage 1)
+
+The rest of this README documents the connector-training baseline. It trains only a
+lightweight MLP connector to align frozen CLIP vision features with a frozen LLM, so
+multimodal alignment costs a few million parameters rather than a few billion.
+
+### Overview
 
 This implementation bridges a frozen CLIP vision encoder (`openai/clip-vit-large-patch14`) and a frozen instruction-tuned LLM (`Qwen/Qwen2.5-1.5B-Instruct`) using a simple 2-layer MLP connector. Only the connector (~3.9M parameters) is trained on image-caption pairs; both the vision encoder and LLM remain frozen throughout training.
 
 **Key Design Principles:**
-- **Simplicity**: No Q-Former, no cross-attention — just a linear projection with GELU
+- **Simplicity**: No Q-Former, no cross-attention: just a linear projection with GELU
 - **Efficiency**: Frozen models save memory; only train the connector
 - **Proven approach**: Follows LLaVA Stage 1 alignment, a well-validated recipe
 
-## Architecture
+### Architecture
 
 ```
 Image (3, 224, 224)
     ↓
-[CLIP ViT-L/14 — Frozen] → 256 patch tokens (B, 256, 1024)
+[CLIP ViT-L/14, frozen] → 256 patch tokens (B, 256, 1024)
     ↓
-[MLP Connector — Trainable] → (B, 256, 1536)
+[MLP Connector, trainable] → (B, 256, 1536)
     ↓ (concatenated with)
 Text Embeddings (B, T, 1536) from LLM embedding table
     ↓
-[Qwen2.5-1.5B-Instruct — Frozen] → Loss
+[Qwen2.5-1.5B-Instruct, frozen] → Loss
 ```
 
 **Training objective**: Next-token prediction on image-text pairs. Visual tokens are masked out of the loss; only the caption tokens contribute to gradient updates on the connector.
 
-## Installation
+### Installation
 
 ```bash
 # Clone or navigate to the project directory
-cd vlm
+cd medical-rag-vlm
 
 # Install dependencies
 pip install -r requirements.txt
@@ -43,9 +96,9 @@ pip install -r requirements.txt
 - CUDA 11.8+ (for GPU training)
 - 12GB+ GPU memory (tested on RTX 3060, A100)
 
-## Quick Start
+### Quick Start
 
-### 1. Prepare Data
+#### 1. Prepare Data
 
 Download the LLaVA-Pretrain dataset or use your own image-text pairs in LLaVA format:
 
@@ -63,7 +116,7 @@ Download the LLaVA-Pretrain dataset or use your own image-text pairs in LLaVA fo
 ]
 ```
 
-### 2. Configure Training
+#### 2. Configure Training
 
 Edit `configs/pretrain_stage1.yaml`:
 
@@ -80,7 +133,7 @@ training:
   num_epochs: 1
 ```
 
-### 3. Train
+#### 3. Train
 
 ```bash
 # Single GPU
@@ -92,7 +145,7 @@ accelerate launch train.py --config configs/pretrain_stage1.yaml
 
 Training logs appear in stdout. Checkpoints are saved every 500 steps to `./checkpoints/pretrain-stage1/`.
 
-### 4. Inference
+#### 4. Inference
 
 ```bash
 python inference.py \
@@ -102,15 +155,20 @@ python inference.py \
   --prompt "What is in this image?"
 ```
 
-## Project Structure
+### Project Structure
 
 ```
-vlm/
-├── train.py                        # Training entry point
-├── inference.py                    # Inference script
+medical-rag-vlm/
+├── medical_rag_experiments.py      # Medical RAG entry point (build-index, baseline-eval, rag-eval)
+├── medical_rag/                    # Retrieval, prompting, metrics and run orchestration
+├── tests/test_medical_rag.py       # Offline test suite for the medical RAG path
+├── RESEARCH_ALIGNMENT.md           # Dataset layout and research-phase command mapping
+├── train.py                        # Connector-baseline training entry point
+├── inference.py                    # Connector-baseline inference script
 ├── requirements.txt                # Dependencies
 ├── configs/
-│   └── pretrain_stage1.yaml        # Hyperparameter config
+│   ├── medical_rag_vlm.yaml        # Medical RAG config (data paths, retrieval weights)
+│   └── pretrain_stage1.yaml        # Connector-baseline hyperparameters
 ├── vlm_model/
 │   ├── utils.py                    # Constants, helper functions
 │   ├── connector.py                # MLP projection layer (trainable)
@@ -128,7 +186,7 @@ vlm/
     └── trainer.py                  # Training loop
 ```
 
-## Key Hyperparameters
+### Key Hyperparameters
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
@@ -140,7 +198,7 @@ vlm/
 | Precision | bf16 | Mixed precision for efficiency |
 | Epochs | 1 | Single pass over 558K samples (if using LLaVA-Pretrain) |
 
-## Performance & Memory
+### Performance & Memory
 
 **Trainable Parameters**: ~3.9M (only the MLP connector)
 **Frozen Parameters**: ~1.8B (CLIP + LLM)
@@ -149,17 +207,17 @@ vlm/
 Expected training time on a single RTX 3060 (12GB) for 558K samples:
 - ~3 days at batch_size=8 with gradient_accumulation=32
 
-## What Gets Trained
+### What Gets Trained
 
 Only the connector's weights are updated:
-- `model.connector.mlp[0].weight` — (1536, 1024)
-- `model.connector.mlp[0].bias` — (1536,)
-- `model.connector.mlp[2].weight` — (1536, 1536)
-- `model.connector.mlp[2].bias` — (1536,)
+- `model.connector.mlp[0].weight`: (1536, 1024)
+- `model.connector.mlp[0].bias`: (1536,)
+- `model.connector.mlp[2].weight`: (1536, 1536)
+- `model.connector.mlp[2].bias`: (1536,)
 
 Both the vision encoder (`vision_encoder.model`) and LLM (`language_model.model`) are frozen via `requires_grad=False`.
 
-## Data Format Details
+### Data Format Details
 
 The dataset expects a JSON file with the LLaVA-Pretrain structure:
 - Each entry must have `"image"` (relative path to image), `"conversations"` (list of turns)
@@ -167,7 +225,7 @@ The dataset expects a JSON file with the LLaVA-Pretrain structure:
 - The `<image>` placeholder in the human message is replaced with visual token embeddings during training
 - Labels are masked (`-100`) for all tokens except the assistant's response
 
-## Inference Details
+### Inference Details
 
 During inference:
 1. The image is preprocessed via CLIP's image processor (224×224 resize, normalization)
@@ -179,36 +237,17 @@ During inference:
 
 The `<image>` token in the prompt is automatically replaced with visual embeddings; it does not appear in the final token sequence.
 
-## Next Steps
+### Next Steps
 
 This implementation covers **Stage 1: Feature Alignment**. Future extensions might include:
 
-1. **Stage 2: Full Model Tuning** — Unfreeze LLM layers and fine-tune on instruction-following data
-2. **Cross-Attention Connector** — Replace MLP with a learned cross-attention mechanism for better spatial reasoning
-3. **Higher-Resolution Images** — Support variable image resolutions and dynamic patching
-4. **Multi-Image Support** — Handle multiple images per prompt
-5. **Evaluation** — Add benchmarks (VQA, captioning, visual reasoning tasks)
+1. **Stage 2: Full Model Tuning**. Unfreeze LLM layers and fine-tune on instruction-following data
+2. **Cross-Attention Connector**. Replace MLP with a learned cross-attention mechanism for better spatial reasoning
+3. **Higher-Resolution Images**. Support variable image resolutions and dynamic patching
+4. **Multi-Image Support**. Handle multiple images per prompt
+5. **Evaluation**. Add benchmarks (VQA, captioning, visual reasoning tasks)
 
-## Medical RAG-VLM Research Pipeline
-
-The repo also includes a research-oriented pipeline aligned with the medical VLM hallucination study in `RESEARCH_ALIGNMENT.md`. It keeps this connector model available as `custom_connector_baseline`, but the primary path evaluates frozen medical VLMs with retrieval augmentation.
-
-```bash
-# Build MIMIC-CXR image/report retrieval indexes
-python medical_rag_experiments.py build-index --config configs/medical_rag_vlm.yaml
-
-# Run frozen medical VLM baseline evaluation
-python medical_rag_experiments.py baseline-eval --config configs/medical_rag_vlm.yaml
-
-# Run retrieval ablations
-python medical_rag_experiments.py rag-eval --mode visual --config configs/medical_rag_vlm.yaml
-python medical_rag_experiments.py rag-eval --mode bm25 --config configs/medical_rag_vlm.yaml
-python medical_rag_experiments.py rag-eval --mode hybrid --config configs/medical_rag_vlm.yaml
-```
-
-Outputs are written under `outputs/` as per-sample JSONL/CSV and aggregate metrics. Medical data is expected through local paths in `configs/medical_rag_vlm.yaml`; do not commit gated clinical datasets.
-
-## Troubleshooting
+### Troubleshooting
 
 **Out of Memory (OOM)**
 - Reduce `per_device_batch_size` (try 4 or 2)
@@ -227,12 +266,12 @@ Outputs are written under `outputs/` as per-sample JSONL/CSV and aggregate metri
 ## References
 
 - **LLaVA**: [Visual Instruction Tuning](https://arxiv.org/abs/2304.08485)
-- **CLIP**: [Learning Transferable Models for Compositional Vision](https://arxiv.org/abs/2103.14030)
+- **CLIP**: [Learning Transferable Visual Models From Natural Language Supervision](https://arxiv.org/abs/2103.00020)
 - **Qwen**: [Qwen2.5 Technical Report](https://qwenlm.github.io/blog/qwen2.5/)
 
 ## License
 
-MIT License. See LICENSE file (if present) for details.
+MIT License. See [LICENSE](LICENSE) for details.
 
 ## Contributing
 
